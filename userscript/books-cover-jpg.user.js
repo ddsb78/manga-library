@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         书库采集 · 金石堂 / 三民 / 豆瓣 / 出版社资料与封面
 // @namespace    local.books.cover
-// @version      2.8.4
+// @version      2.8.6
 // @description  勾选或粘贴本站链接，核对作品与卷号，导出作品／单卷原图 ZIP 或 Excel；新版 ZIP 需 PC 1.0.12。支持读册生活、金石堂、三民、豆瓣、出版社及博客来。
 // @author       you
 // @homepageURL  https://github.com/ddsb78/manga-library/tree/main/userscript
@@ -493,6 +493,25 @@
     const value=clean(code);
     return /^[0-9]{13}$/.test(value) ? `https://cdnec.sanmin.com.tw/product_images/${value.slice(3,6)}/${value.slice(3,12)}.jpg` : '';
   }
+  function kingstoneGalleryProduct(url) {
+    return url.origin==='https://www.kingstone.com.tw' && !url.search
+      ? url.pathname.match(/^\/comm\/productimage\/([0-9]{13})\/b$/)?.[1] || '' : '';
+  }
+  function kingstoneCoverAsset(url) {
+    return url.hostname==='assets.kingstone.com.tw' && /^\/(?:prodassets|book\/images\/product)\//i.test(url.pathname);
+  }
+  function kingstonePlaceholder(url) {
+    return /^https:\/\/(?:assets|cdn)\.kingstone\.com\.tw\/(?:[^?#]*\/)?(?:restricted|noimage|no_image|noimg_load|nopic|no_pic|default|comingsoon|coming_soon)\.[a-z]+(?:[?#]|$)/i.test(url);
+  }
+  function kingstoneCoverUrl(value, page) {
+    if (!value) return '';
+    try {
+      const image=new URL(value,page), product=kingstoneGalleryProduct(image);
+      if (product && !new URL(page).pathname.match(new RegExp('^/basic/'+product+'/?$'))) return '';
+      if (!product && !kingstoneCoverAsset(image) && image.hostname!=='cdn.kingstone.com.tw') return '';
+      return originalCover(image.href);
+    } catch { return ''; }
+  }
   function retailerAdapters() {
     const text=(doc,selector)=>clean(doc.querySelector(selector)?.textContent);
     const meta=(doc,name)=>doc.querySelector(`meta[property="${name}"]`)?.content || '';
@@ -516,12 +535,15 @@
       product:u=>/^\/basic\/[0-9]{13}\/?$/.test(u.pathname)?`${u.origin}${u.pathname.replace(/\/$/,'')}/`:null,
       list:u=>/^\/search\/key\//.test(u.pathname),
       collect:(doc)=>[...doc.querySelectorAll('.modFilterProd .mod_prod_card .pdnamebox a[href],li.displayunit h3 a[href]')].map(a=>({url:a.getAttribute('href'),title:clean(a.textContent)})),
-      parse:doc=>{const f=kingstoneFields(doc),code=f.ISBN || f.EAN || '';const supplied=meta(doc,'og:image');
+      parse:(doc,url)=>{const f=kingstoneFields(doc),code=f.ISBN || f.EAN || '';
+        const supplied=kingstoneCoverUrl(meta(doc,'og:image'),url);
+        const gallery=kingstoneCoverUrl(doc.querySelector('.my-gallery a.glightbox[data-type="image"]')?.getAttribute('href'),url);
+        const sanmin=sanminCover(code);
         return {title:text(doc,'h1'),authors:clean(f['作者']).split(/\s*[/／、;；]\s*/).filter(Boolean),publisher:f['出版社'],...valueCode(code),
           pub_date:date(f['出版日期']),description:paragraphs(doc.querySelector('.pdintro_txt1field.panelCon > span')),
           spec:[f['商品規格'],f['裝訂'],f['頁數']?`${f['頁數']}頁`:''].filter(Boolean).join('；'),rating:f['分級'],
           list_price:amount(text(doc,'.basicunit.price1 s b.sty00') || (!doc.querySelector('.basicunit.price1 s') ? text(doc,'.basicunit.price1 > .basicfield > span > b.sty2') : '')),currency:'TWD',
-          cover:/\/(?:restricted|noimage|no_image|noimg_load|nopic|no_pic|default)\.[a-z]+$/i.test(supplied)?sanminCover(code):supplied || sanminCover(code),cover_alternative:sanminCover(code)};},
+          cover:supplied || gallery || sanmin,cover_alternative:sanmin};},
       series:()=>''},
     {key:'sanmin',label:'三民',region:'TW',hosts:['www.sanmin.com.tw'],coverHosts:['cdnec.sanmin.com.tw'],
       product:u=>/^\/product\/index\/[0-9]+\/?$/.test(u.pathname)?`${u.origin}${u.pathname.replace(/\/$/,'')}`:null,
@@ -579,7 +601,7 @@
   const DOUBAN = typeof location !== 'undefined' && location.hostname === 'book.douban.com';
   const CURRENT_SITE = typeof location !== 'undefined' ? SITE_ADAPTERS.find(s=>s.hosts.includes(location.hostname)) : null;
   const SITE_NAME = CURRENT_SITE?.label || (DOUBAN ? '豆瓣' : '博客来');
-  const CACHE = CURRENT_SITE ? (['kingstone','dart'].includes(CURRENT_SITE.key) ? 'bcd-publisher-v2:' : 'bcd-publisher-v1:')+CURRENT_SITE.key : DOUBAN ? 'bcd-douban-v2' : 'bcd-library-v3';
+  const CACHE = CURRENT_SITE ? 'bcd-publisher-v'+({kingstone:3,dart:2}[CURRENT_SITE.key] || 1)+':'+CURRENT_SITE.key : DOUBAN ? 'bcd-douban-v2' : 'bcd-library-v3';
   const COOLDOWN = CURRENT_SITE ? 'bcd-publisher-cooldown-v1:'+CURRENT_SITE.key : DOUBAN ? 'bcd-douban-cooldown-v1' : 'bcd-cooldown-v2';
   const MAX_ITEMS = 300, MAX_ZIP = 128 * 1024 * 1024, GAP = 2000;
   const SEARCH_CHOICES = {
@@ -645,7 +667,9 @@
     try {
       let u = new URL(String(raw || '').replace(/&amp;/g, '&'), typeof location!=='undefined' && location.protocol==='https:' ? location.href : 'https://www.books.com.tw');
       if (u.username || u.password || u.port || !['http:','https:'].includes(u.protocol)) return '';
-      if(SITE_ADAPTERS.some(s=>s.coverHosts.includes(u.hostname))) {
+      if(kingstonePlaceholder(u.href)) return '';
+      if(kingstoneGalleryProduct(u)) {u.hash='';return u.href;}
+      if(kingstoneCoverAsset(u) || SITE_ADAPTERS.some(s=>s.coverHosts.includes(u.hostname))) {
         // Publisher/CDN URLs may carry required signatures and have no extension.
         if(u.protocol!=='https:' || u.pathname==='/' || /(?:login|captcha)/i.test(u.pathname)) return '';
         const taazeImage=u.hostname==='media.taaze.tw' && /^\/show(?:ProdImage|Thumbnail|LargeImage)\.html$/.test(u.pathname) && /^111[0-9]{8}$/.test(u.searchParams.get('sc') || '');
@@ -700,6 +724,12 @@
     }
     return null;
   }
+  function numberedExtra(title) {
+    const match=title.match(/^(.+?番外[篇編编])\s*[.、:]?\s*(?:\(\s*(\d{1,3})\s*\)|(?:第\s*)?(\d{1,3}))(.*)$/);
+    if(!match || /^\s*(?:[-–—~〜～/+,、.與与及]\s*)?\d/.test(match[4])) return null;
+    const number=Number(match[2] || match[3]);
+    return number>=1 && number<=300 ? {root:match[1].trim(),number:String(number)} : null;
+  }
   function identity(title) {
     let t = clean(title).normalize('NFKC').replace(/^博客來[-－—:：]\s*/, '');
     const boxed = /套書|套书|合售|盒裝|盒装|全套|\d+\s*[-~～]\s*\d+\s*[集卷冊册]/.test(t);
@@ -724,7 +754,8 @@
     const completed = /(?:[(\s](?:完[結结]?|END)[)]?|[\d一二三四五六七八九十]+[)]?完[)]?)\s*$/i.test(t);
     t = t.replace(/[(]\s*(?:完[結结]?|END)\s*[)]\s*$|\s+(?:完[結结]?|END)\s*$/i, '').trim();
     let volume = '', sequence = 'numeric', count = null;
-    const single = t.match(/(?:[(\s]|^)(全[一1](?:[卷冊册集])?|一本完|單冊完結|单册完结|全)[)]?\s*$/);
+    const extra = kind==='extra' && !boxed ? numberedExtra(t) : null;
+    const single = !extra && t.match(/(?:[(\s]|^)(全[一1](?:[卷冊册集])?|一本完|單冊完結|单册完结|全)[)]?\s*$/);
     const position = t.match(/(?:[(\s](上|中|下)(?:卷|冊|册)?|(?:卷|冊|册)(上|中|下)|(上|中|下)(?:卷|冊|册))[)]?\s*$/);
     const digits='[\\d零〇一二三四五六七八九十百壹貳贰參叁肆伍陸陆柒捌玖拾佰兩两]+(?:\\.\\d+)?';
     const numeric = t.match(new RegExp('(?:第\\s*|[(\\s])('+digits+')\\s*(?:卷|巻|集|冊|册)?\\s*(?:[)]?\\s*完)?[)]?\\s*$')) ||
@@ -736,7 +767,8 @@
     if (single) { volume = '全'; sequence = 'single'; count = 1; }
     else if (position) { volume = position[1] || position[2] || position[3]; }
     else if (numeric) volume = numberText(numeric[1]);
-    if (named && (!numeric || named.index<=numeric.index)) { t=named.root; volume=named.number; }
+    if (extra) { t=extra.root; volume=extra.number; }
+    else if (named && (!numeric || named.index<=numeric.index)) { t=named.root; volume=named.number; }
     else if (suffix) t = t.slice(0, suffix.index).replace(/\(\s*$/,'').trim();
     t = t.replace(/[\s:：\-－—]+$/, '').trim();
     if (!volume && kind !== 'main') volume = KINDS.find(([k]) => k === kind)[1].replace(' / ', '');
@@ -1395,6 +1427,11 @@
     if(!hit || Date.now()-hit.fetchedAt>=TTL) return null;
     if(!id.startsWith('douban-') && !hit.metadataRevision && !hit.entry?.authors?.length) return null;
     const rec=structuredClone(hit), parts=identity(rec.title);
+    // Replace the old generic extra label in cached metadata; the review edits are stored separately.
+    if(rec.entry.volume_kind==='extra' && rec.entry.volume_number==='外传番外' && /^\d+$/.test(parts.volume_number)) {
+      rec.entry.work_title=parts.work_title;
+      rec.entry.volume_number=parts.volume_number;
+    }
     rec.ebook=!DOUBAN && parts.ebook;
     if (rec.ebook && !id.startsWith('pub-')) {
       rec.entry.volume_title=stripEbookSuffix(rec.title);
@@ -1608,7 +1645,9 @@
             reject(failure('HTTP '+res.status+'：已暂停，最早 '+new Date(Date.now()+ms).toLocaleTimeString()+' 后继续。','cooldown',ms));
           } else if ([401,403,418].includes(res.status)) reject(failure('站方拒绝当前访问或要求登录/验证（HTTP '+res.status+'）。请打开该书核查后继续。','challenge'));
           else if (res.status>=200 && res.status<300) {
-            if(blob && !originalCover(res.finalUrl || url)) reject(failure('封面跳转到其他来源，未保存。','challenge'));
+            const address=res.finalUrl || url;
+            if(blob && kingstonePlaceholder(address)) reject(failure('金石堂返回了封面占位图。','invalid_image'));
+            else if(blob && !originalCover(address)) reject(failure('封面跳转到其他来源，未保存。','challenge'));
             else if(blob && !/^image\/(?:jpeg|png|webp|gif)(?:;|$)/i.test(res.response?.type || '')) reject(failure('封面未返回可识别的图片，未保存。','invalid_image'));
             else resolve(blob ? res.response : {html:body,url:res.finalUrl || url});
           }
@@ -1616,14 +1655,18 @@
         }),onerror:finish(() => reject(failure('网络请求失败，请检查网络与油猴站点权限。','transient'))),
         ontimeout:finish(() => reject(failure('请求超时。','transient'))),
         onabort:finish(() => reject(failure('已暂停，已读取的资料保留。','pause')))};
-      // Same-origin Books HTML uses the current tab's browser session. Images
-      // and cross-origin requests retain the script manager's existing transport.
-      if(!blob && location.hostname==='www.books.com.tw' && new URL(url).origin===location.origin) {
+      const target=new URL(url);
+      const booksPage=!blob && location.hostname==='www.books.com.tw' && target.origin===location.origin;
+      // Kingstone serves restricted covers through the product page's session.
+      const kingstoneImage=blob && CURRENT_SITE?.key==='kingstone' && (kingstoneGalleryProduct(target) || kingstoneCoverAsset(target));
+      if(booksPage || kingstoneImage) {
         const controller=new AbortController();
         state.abort=()=>{controller.abort();handlers.onabort();};
         timer=setTimeout(()=>{controller.abort();handlers.ontimeout();},30000);
-        fetch(url,{credentials:'include',signal:controller.signal}).then(async res=>{
-          handlers.onload({status:res.status,responseText:await res.text(),finalUrl:res.url,
+        fetch(url,{credentials:booksPage ? 'include' : 'same-origin',signal:controller.signal}).then(async res=>{
+          const payload=blob ? {response:res.ok && !kingstonePlaceholder(res.url) ? await res.blob() : null}
+            : {responseText:await res.text()};
+          handlers.onload({status:res.status,...payload,finalUrl:res.url,
             responseHeaders:'Retry-After: '+(res.headers.get('retry-after') || '')});
         }).catch(handlers.onerror);
       } else {
@@ -1913,7 +1956,8 @@
     try {
       ensurePublisherReady();
       const blob=await fetchCoverBlob(record);
-      if(!blob)throw failure('金石堂和三民目前都没有可用封面。');
+      if(!blob)throw failure(CURRENT_SITE?.key==='kingstone'
+        ? '金石堂和三民没有返回可下载的封面原图。' : '商品页没有返回可下载的封面原图。');
       const image=await createImageBitmap(blob); image.close(); // Never save a login/error page as a cover.
       const ext={'image/jpeg':'jpg','image/png':'png','image/webp':'webp','image/gif':'gif'}[blob.type.split(';')[0]] || record.cover.split('.').pop();
       save(blob,filename(record.title)+'.'+ext); progress('已保存封面原始文件；未重绘，也未重新压缩。');

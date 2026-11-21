@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         书库采集 · 金石堂 / 三民 / 豆瓣 / 出版社资料与封面
 // @namespace    local.books.cover
-// @version      2.8.6
+// @version      2.8.7
 // @description  勾选或粘贴本站链接，核对作品与卷号，导出作品／单卷原图 ZIP 或 Excel；新版 ZIP 需 PC 1.0.12。支持读册生活、金石堂、三民、豆瓣、出版社及博客来。
 // @author       you
 // @homepageURL  https://github.com/ddsb78/manga-library/tree/main/userscript
@@ -1648,8 +1648,17 @@
             const address=res.finalUrl || url;
             if(blob && kingstonePlaceholder(address)) reject(failure('金石堂返回了封面占位图。','invalid_image'));
             else if(blob && !originalCover(address)) reject(failure('封面跳转到其他来源，未保存。','challenge'));
-            else if(blob && !/^image\/(?:jpeg|png|webp|gif)(?:;|$)/i.test(res.response?.type || '')) reject(failure('封面未返回可识别的图片，未保存。','invalid_image'));
-            else resolve(blob ? res.response : {html:body,url:res.finalUrl || url});
+            else if (blob) {
+              const image = res.response;
+              const mime = image?.type.split(';', 1)[0].trim() || '';
+              const canonicalMime = mime === 'image/jpg' ? 'image/jpeg' : mime;
+              if (!/^image\/(?:jpeg|png|webp|gif)$/.test(canonicalMime)) {
+                reject(failure('封面未返回可识别的图片，未保存。', 'invalid_image'));
+              } else {
+                // The CDN labels some JPEGs image/jpg. Correct the type while preserving the original bytes.
+                resolve(image.type === canonicalMime ? image : image.slice(0, image.size, canonicalMime));
+              }
+            } else resolve({html:body,url:res.finalUrl || url});
           }
           else reject(failure('HTTP '+res.status, blob && [404,410].includes(res.status) ? 'missing_image' : res.status>=500 ? 'transient' : 'error'));
         }),onerror:finish(() => reject(failure('网络请求失败，请检查网络与油猴站点权限。','transient'))),

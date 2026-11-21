@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         书库采集 · 金石堂 / 三民 / 豆瓣 / 出版社资料与封面
 // @namespace    local.books.cover
-// @version      2.8.3
+// @version      2.8.4
 // @description  勾选或粘贴本站链接，核对作品与卷号，导出作品／单卷原图 ZIP 或 Excel；新版 ZIP 需 PC 1.0.12。支持读册生活、金石堂、三民、豆瓣、出版社及博客来。
 // @author       you
 // @homepageURL  https://github.com/ddsb78/manga-library/tree/main/userscript
@@ -314,13 +314,30 @@
       {key:'dart',label:'d/art 原动力视觉',region:'TW',hosts:['www.d-art-shop.tw'],coverHosts:['cdn.store-assets.com'],product:dartProduct,
         list:u=>u.hostname==='www.d-art-shop.tw' && /^\/collections\/[^/]+\/?$/.test(u.pathname),
         parse(doc,url){
-          const raw=defaults(text(doc,'.product-single h1'),'原动力视觉','TWD'), node=doc.querySelector('.product-description.rte'), content=paragraphs(node);
-          const field=label=>clean((content.match(new RegExp(`${label}\\s*[｜:：]\\s*([^\\n]+)`)) || [])[1]);
+          const title=text(doc,'.product-single h1'), raw=defaults(title,'原动力视觉','TWD');
+          const node=doc.querySelector('.product-description.rte'), content=paragraphs(node);
+          const field=label=>clean(content.match(new RegExp(`(?:^|\\n)(?:${label})[ \\t]*[｜:：][ \\t]*([^\\n]+)`))?.[1]);
           const cover=[...node?.querySelectorAll('img') || []].find(n=>/(?:^|[_\s])封面$/.test(clean(n.alt)));
-          const category=field('商品類別'), company=field('發行公司'), title=raw.title;
-          const sku=field('商品編號');
-          return Object.assign(raw,{authors:field('作\\s*者').split(/[、／]/).map(clean).filter(Boolean),isbn:field('ISBN'),legacy_barcode:field('條\\s*碼'),pub_date:date(field('出版日期') || field('發行日期')),spec:(content.match(/[AB]\d開本[^\n]*/) || [])[0] || '',rating:/18禁|限制級/.test(content)?'限制級':'',list_price:amount(field('售\\s*價')),cover:abs(cover?.getAttribute('src'),url),publisher:/原動力視覺|d\/art/i.test(company)?'原动力视觉':company || null,
-            blocked:category && category!=='漫畫' && category!=='畫集' ? '此商品不是可导出的书籍，请核对商品类别' : /套組|合售|套書/.test(title) ? '特典套组或合售不能当作一卷导出，请核对单本' : !/^DAV-/i.test(sku) || !/繁中|繁體中文/.test(title+' '+field('商品版本')) ? '仅支持已确认的 d/art 繁中出版单本，请核对发行公司与版本' : ''});
+          const category=field('商品類別|類\\s*別'), company=field('發行公司|出\\s*版');
+          const isBook=category==='漫畫' || category==='畫集';
+          const isDart=/原動力視覺|d\/art/i.test(company);
+          const variants=doc.querySelectorAll('.product-single #productSelect option[data-sku]');
+          // Older EasyStore pages put the SKU in their only purchase option.
+          const sku=field('商品編號') || (isBook && isDart && variants.length===1 ? clean(variants[0].dataset.sku) : '');
+          const version=field('商品版本|版\\s*本');
+          const blocked=category && !isBook ? '此商品不是可导出的书籍，请核对商品类别'
+            : /套組|合售|套書/.test(title) ? '特典套组或合售不能当作一卷导出，请核对单本'
+            : !/^DAV-/i.test(sku) || !/繁中|繁體中文/.test(title+' '+version) ? '仅支持已确认的 d/art 繁中出版单本，请核对发行公司与版本' : '';
+          const released=field('出版日期|發行日期|發售日');
+          const pubDate=date(released);
+          const whole=!blocked && isBook && !identity(title).volume_number && /單行本\s*(?:乙|一|1)[本冊]|全一冊/.test(content);
+          const volume=whole ? {volume_number:'全',volume_sequence_format:'single',published_volume_count:1,serial_status:'completed'} : {};
+          return Object.assign(raw,volume,{
+            authors:field('作\\s*者').split(/[、／]/).map(clean).filter(Boolean),isbn:field('ISBN'),legacy_barcode:field('條\\s*碼'),
+            pub_date:pubDate,metadata_note:released && !pubDate ? '原站發售日：'+released : '',
+            spec:(content.match(/[AB]\d開本[^\n]*/) || [])[0] || '',rating:/18禁|限制級/.test(content)?'限制級':'',
+            list_price:amount(field('售\\s*價')),cover:abs(cover?.getAttribute('src'),url),publisher:isDart?'原动力视觉':company || null,blocked,
+          });
         },collect:(doc,url)=>[...doc.querySelectorAll('.grid-uniform.grid-link__container .product_grid-item')].map(row=>{const a=row.querySelector('a[href*="/products/"]');return {url:a ? dartProduct(new URL(a.getAttribute('href'),url)) : '',title:text(row,'.grid-link__title')};}).filter(row=>row.url && row.title),series:()=>''},
     ];
   }
@@ -562,7 +579,7 @@
   const DOUBAN = typeof location !== 'undefined' && location.hostname === 'book.douban.com';
   const CURRENT_SITE = typeof location !== 'undefined' ? SITE_ADAPTERS.find(s=>s.hosts.includes(location.hostname)) : null;
   const SITE_NAME = CURRENT_SITE?.label || (DOUBAN ? '豆瓣' : '博客来');
-  const CACHE = CURRENT_SITE ? (CURRENT_SITE.key==='kingstone' ? 'bcd-publisher-v2:' : 'bcd-publisher-v1:')+CURRENT_SITE.key : DOUBAN ? 'bcd-douban-v2' : 'bcd-library-v3';
+  const CACHE = CURRENT_SITE ? (['kingstone','dart'].includes(CURRENT_SITE.key) ? 'bcd-publisher-v2:' : 'bcd-publisher-v1:')+CURRENT_SITE.key : DOUBAN ? 'bcd-douban-v2' : 'bcd-library-v3';
   const COOLDOWN = CURRENT_SITE ? 'bcd-publisher-cooldown-v1:'+CURRENT_SITE.key : DOUBAN ? 'bcd-douban-cooldown-v1' : 'bcd-cooldown-v2';
   const MAX_ITEMS = 300, MAX_ZIP = 128 * 1024 * 1024, GAP = 2000;
   const SEARCH_CHOICES = {

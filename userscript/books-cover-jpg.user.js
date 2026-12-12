@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         书库采集 · 金石堂 / 三民 / 豆瓣 / 出版社资料与封面
 // @namespace    local.books.cover
-// @version      2.8.7
+// @version      2.8.8
 // @description  勾选或粘贴本站链接，核对作品与卷号，导出作品／单卷原图 ZIP 或 Excel；新版 ZIP 需 PC 1.0.12。支持读册生活、金石堂、三民、豆瓣、出版社及博客来。
 // @author       you
 // @homepageURL  https://github.com/ddsb78/manga-library/tree/main/userscript
@@ -730,6 +730,21 @@
     const number=Number(match[2] || match[3]);
     return number>=1 && number<=300 ? {root:match[1].trim(),number:String(number)} : null;
   }
+  /**
+   * @param {string} title
+   * @param {string} digits
+   */
+  function volumeBeforeSubtitle(title, digits) {
+    // An explicit volume marker can touch the subtitle. Its number takes
+    // precedence over any digits at the end of the subtitle.
+    const match = title.match(new RegExp('\\(\\s*(?:第\\s*)?('+digits+')\\s*[卷巻集冊册]?\\s*\\)')) ||
+      title.match(new RegExp('(?:第\\s*|\\s+)('+digits+')\\s*[卷巻集冊册]'));
+    if (!match || !match.index) return null;
+    const number = numberText(match[1]);
+    if (!number || Number(number) >= 1000) return null;
+    const rest = title.slice(match.index + match[0].length).trim();
+    return /^[:、·—–-]?\s*[「『《〈“"]?\p{L}/u.test(rest) ? match : null;
+  }
   function identity(title) {
     let t = clean(title).normalize('NFKC').replace(/^博客來[-－—:：]\s*/, '');
     const boxed = /套書|套书|合售|盒裝|盒装|全套|\d+\s*[-~～]\s*\d+\s*[集卷冊册]/.test(t);
@@ -758,7 +773,8 @@
     const single = !extra && t.match(/(?:[(\s]|^)(全[一1](?:[卷冊册集])?|一本完|單冊完結|单册完结|全)[)]?\s*$/);
     const position = t.match(/(?:[(\s](上|中|下)(?:卷|冊|册)?|(?:卷|冊|册)(上|中|下)|(上|中|下)(?:卷|冊|册))[)]?\s*$/);
     const digits='[\\d零〇一二三四五六七八九十百壹貳贰參叁肆伍陸陆柒捌玖拾佰兩两]+(?:\\.\\d+)?';
-    const numeric = t.match(new RegExp('(?:第\\s*|[(\\s])('+digits+')\\s*(?:卷|巻|集|冊|册)?\\s*(?:[)]?\\s*完)?[)]?\\s*$')) ||
+    const numeric = (!boxed && volumeBeforeSubtitle(t, digits)) ||
+      t.match(new RegExp('(?:第\\s*|[(\\s])('+digits+')\\s*(?:卷|巻|集|冊|册)?\\s*(?:[)]?\\s*完)?[)]?\\s*$')) ||
       t.match(new RegExp('(?:第\\s*|[(\\s])('+digits+')\\s*(?:卷|巻|集|冊|册)?[)]?\\s*[:：]\\s*.+$')) ||
       t.match(new RegExp('(?:卷|巻|集|冊|册)\\s*('+digits+')[)]?\\s*$')) ||
       t.match(new RegExp('('+digits+')\\s*(?:卷|巻|集|冊|册)[)]?\\s*$')) || t.match(/(?<=[\u3400-\u9fff])([0-9]{1,3})\s*$/);
@@ -1514,7 +1530,14 @@
     if(explicit('work')) e.work_title=clean(ui.work.value);
     if(explicit('region')) e.region=ui.region.value;
     if(explicit('edition')) {e.edition_type=ui.edition.value;e.edition_label=labelOf(EDITIONS,ui.edition.value);}
-    if(explicit('sequence') && e.sequence_role==='primary') e.volume_sequence_format=ui.sequence.value;
+    const sequence=explicit('sequence');
+    if(sequence && e.sequence_role==='primary') {
+      e.volume_sequence_format=sequence;
+      if(sequence==='single' && !clean(e.volume_number)) {
+        e.volume_number='全';
+        e.serial_status='completed';
+      }
+    }
     if(explicit('serial') && e.sequence_role==='primary') e.serial_status=ui.serial.value;
     if(explicit('total') && e.sequence_role==='primary') e.published_volume_count=+ui.total.value;
     if(explicit('authors')) e.authors=ui.authors.value.split(/[、,，;；]/).map(clean).filter(Boolean);

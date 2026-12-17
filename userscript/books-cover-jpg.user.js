@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         书库采集 · 金石堂 / 三民 / 豆瓣 / 出版社资料与封面
 // @namespace    local.books.cover
-// @version      2.8.8
+// @version      2.8.9
 // @description  勾选或粘贴本站链接，核对作品与卷号，导出作品／单卷原图 ZIP 或 Excel；新版 ZIP 需 PC 1.0.12。支持读册生活、金石堂、三民、豆瓣、出版社及博客来。
 // @author       you
 // @homepageURL  https://github.com/ddsb78/manga-library/tree/main/userscript
@@ -540,6 +540,7 @@
         const gallery=kingstoneCoverUrl(doc.querySelector('.my-gallery a.glightbox[data-type="image"]')?.getAttribute('href'),url);
         const sanmin=sanminCover(code);
         return {title:text(doc,'h1'),authors:clean(f['作者']).split(/\s*[/／、;；]\s*/).filter(Boolean),publisher:f['出版社'],...valueCode(code),
+          preorder:[...doc.querySelectorAll('.basicunit button,.basicunit .prodmark,.basicunit a')].some(n=>/^(?:立即|開放)?預購$/.test(clean(n.textContent))),
           pub_date:date(f['出版日期']),description:paragraphs(doc.querySelector('.pdintro_txt1field.panelCon > span')),
           spec:[f['商品規格'],f['裝訂'],f['頁數']?`${f['頁數']}頁`:''].filter(Boolean).join('；'),rating:f['分級'],
           list_price:amount(text(doc,'.basicunit.price1 s b.sty00') || (!doc.querySelector('.basicunit.price1 s') ? text(doc,'.basicunit.price1 > .basicfield > span > b.sty2') : '')),currency:'TWD',
@@ -737,17 +738,57 @@
   function volumeBeforeSubtitle(title, digits) {
     // An explicit volume marker can touch the subtitle. Its number takes
     // precedence over any digits at the end of the subtitle.
-    const match = title.match(new RegExp('\\(\\s*(?:第\\s*)?('+digits+')\\s*[卷巻集冊册]?\\s*\\)')) ||
+    const match = title.match(new RegExp('\\(\\s*(?:(?:第|卷|巻)\\s*)?('+digits+')\\s*[卷巻集冊册]?\\s*\\)')) ||
       title.match(new RegExp('(?:第\\s*|\\s+)('+digits+')\\s*[卷巻集冊册]'));
     if (!match || !match.index) return null;
     const number = numberText(match[1]);
     if (!number || Number(number) >= 1000) return null;
     const rest = title.slice(match.index + match[0].length).trim();
-    return /^[:、·—–-]?\s*[「『《〈“"]?\p{L}/u.test(rest) ? match : null;
+    if (/^(?:的|之|歲|岁|年級|年级)/.test(rest) && /(?:\s|第|\()0*\d{1,3}(?:卷|集|冊)?\)?$/.test(rest)) return null;
+    return /^[:、·—–~〜-]?\s*[「『《〈“"]?\p{L}/u.test(rest) ? match : null;
   }
+  // Multi-book products are reviewable but must never enter the single-ISBN ZIP as one book.
+  function bundleInfo(t) {
+    const set = /套[書书裝装]|盒[裝装]|[書书]盒組|全套|不分售|合售|同捆|BOX\s*(?:SET|\d)/i.test(t);
+    const count = t.match(/(全|共)\s*([\d零〇一二三四五六七八九十百兩两]+)\s*[卷冊册本]/);
+    const units = count ? Number(numberText(count[2])) : 0;
+    const named = t.match(/上\s*[冊册卷]?\s*([+/、&和及]?)\s*(中\s*[+/、&和及]?\s*)?下[冊册卷]?\s*(不分售|合售|套[書书]|合[訂订])?/);
+    const range = t.match(/(?:VOL\.?\s*|第\s*)?(\d{1,3})\s*[卷巻冊册]?\s*([-–—~〜至+&])\s*(?:VOL\.?\s*|第\s*)?(\d{1,3})\s*[卷巻冊册]?/i);
+    const result=(token,number,n)=>{
+      const root = t.slice(0,token.index).replace(/(?:[ (\[【\-:]|盒裝|盒装|紀念|纪念|套[書书裝装]|同捆|全套|合售|BOX\s*\d*|首刷(?:限定|特[裝装])版)+$/i,'').trim();
+      return {root:root || t, number:n>1 && n<=50 && (!units || units===n) ? number : ''};
+    };
+    if (named && (set || named[1] || named[3] || units>1)) return result(named,named[2]?'上+中+下':'上+下',named[2]?3:2);
+    if (range && range.index && !/\d/.test(t[range.index-1]) &&
+        (set || units>1 || /[卷巻冊册]|vol/i.test(range[0]) || /[(【[]/.test(t[range.index-1]) ||
+          (/\s/.test(t[range.index-1]) && /^(?:$|[(【[])/.test(t.slice(range.index+range[0].length).trim())))) {
+      const first=Number(range[1]), last=Number(range[3]), plus=/[+&]/.test(range[2]);
+      const rest=t.slice(range.index+range[0].length).trim();
+      const valid=!rest.startsWith('集') && first>0 && last>0 && first<=300 && last<=300 && first!==last && !/^[\d+&~〜-]|[0-9]\s*[-+~]\s*[0-9]/.test(rest);
+      return result(range,first+(plus?'+':'-')+last,valid ? (plus?2:last-first+1) : 0);
+    }
+    if (units>1) return result(count,count[1]==='全'?'1-'+units:'',units);
+    return set ? {root:t,number:''} : null;
+  }
+
+  function pendingDate(date) {
+    return /^\d{4}-\d\d-\d\d/.test(date || '') && date.slice(0,10)>new Date(Date.now()+28800000).toISOString().slice(0,10);
+  }
+  function markPending(entry, warnings, preorder) {
+    if(!preorder && !pendingDate(entry.pub_date)) return;
+    entry.serial_status='unknown';
+    entry.published_volume_count=null;
+    if (entry.pub_date) {
+      entry.notes=(entry.notes || '')+'\n原站预告日期：'+entry.pub_date;
+      entry.pub_date=null;
+    }
+    if (!warnings.includes('预购商品，请核对出版和到货状态')) warnings.push('预购商品，请核对出版和到货状态');
+  }
+
   function identity(title) {
     let t = clean(title).normalize('NFKC').replace(/^博客來[-－—:：]\s*/, '');
-    const boxed = /套書|套书|合售|盒裝|盒装|全套|\d+\s*[-~～]\s*\d+\s*[集卷冊册]/.test(t);
+    const bundled = bundleInfo(t);
+    const boxed = Boolean(bundled) || /\d+\s*[-~～]\s*\d+\s*[集卷冊册]/.test(t);
     const ebook = /電子書|电子书|e-?book/i.test(t);
     if (ebook) t = stripEbookSuffix(t);
     let kind = /公式|導讀|导读|設定集|设定集|資料集|资料集/.test(t) ? 'guidebook' :
@@ -759,25 +800,36 @@
     const edition = editions.find(([re]) => re.test(t));
     const editionType = edition?.[1] || 'tankobon';
     const editionLabel = edition ? (t.match(edition[0]) || [])[0] : '单行本';
-    const print = /首刷限定/.test(t) ? 'first_print_limited' : /首刷/.test(t) ? 'first_print' : /限定/.test(t) ? 'limited' : 'standard';
+    const limited = /限定|特[裝装]版|特[別别]版/.test(t);
+    const print = /首刷/.test(t) ? (limited?'first_print_limited':'first_print') : limited?'limited':'standard';
+    if (bundled?.number) t=bundled.root;
+    t=t.replace(/\s*(?:[([【]\s*)?(?:首刷[書书]盒版|(?:首刷)?(?:特[裝装]版|特[別别]版|附[錄录]版)|限制級|限|※特賣品不可退)\s*[)\]】]?\s*$/,'').trim();
     t = t.replace(/[（(【[][^）)】\]]*(?:首刷|限定)[^）)】\]]*[）)】\]]/g, '').trim();
     // Editions occur before OR after the volume. Remove them before parsing,
     // but retain their separate identity so different editions never collapse.
-    if (edition) t = t.replace(edition[0], '').replace(/\(\s*\)/g, '').trim();
+    if (edition) t = t.replace(edition[0], ' ').replace(/\(\s*\)/g, '').trim();
     t = t.replace(/^[‧·・：:、\-－—\s]+/, '').replace(/[‧·・：:、\-－—\s]+$/, '').trim();
     t = t.replace(/[【[]([^】\]]+)[】\]]/g, '($1)');
-    const completed = /(?:[(\s](?:完[結结]?|END)[)]?|[\d一二三四五六七八九十]+[)]?完[)]?)\s*$/i.test(t);
+    t=t.replace(/(\d\)?)\s*(?:漫[畫画]|\(漫[畫画]版?\))\s*$/, '$1')
+      .replace(/\s+首刷(?:限定|特[裝装]|附[錄录])版\s*[-:]?\s*(?=\d{1,3}$)/, ' ')
+      .replace(/(\s\d{1,3})\.$/,'$1');
+    const numberedEnd=/\d\)?\s*\(全\)$/.test(t);
+    if(numberedEnd) t=t.replace(/\s*\(全\)$/,'').trim();
+    const completed = numberedEnd || /(?:[(\s](?:完[結结]?|END)[)]?|[\d一二三四五六七八九十]+[)]?完[)]?)\s*$/i.test(t);
     t = t.replace(/[(]\s*(?:完[結结]?|END)\s*[)]\s*$|\s+(?:完[結结]?|END)\s*$/i, '').trim();
+    t=t.replace(/(\d)完$/, '$1').replace(/(?:VOL\.?|vol\.?)\s*(?=\d{1,3}$)/,' ');
     let volume = '', sequence = 'numeric', count = null;
     const extra = kind==='extra' && !boxed ? numberedExtra(t) : null;
-    const single = !extra && t.match(/(?:[(\s]|^)(全[一1](?:[卷冊册集])?|一本完|單冊完結|单册完结|全)[)]?\s*$/);
+    const single = !extra && !/\(\s*\d{1,3}\s*\)\s*\p{L}/u.test(t) && t.match(/(?:[(\s]|^)(全[一1](?:[卷冊册集])?|一本完|單冊完結|单册完结|全)[)]?\s*$/);
     const position = t.match(/(?:[(\s](上|中|下)(?:卷|冊|册)?|(?:卷|冊|册)(上|中|下)|(上|中|下)(?:卷|冊|册))[)]?\s*$/);
     const digits='[\\d零〇一二三四五六七八九十百壹貳贰參叁肆伍陸陆柒捌玖拾佰兩两]+(?:\\.\\d+)?';
     const numeric = (!boxed && volumeBeforeSubtitle(t, digits)) ||
       t.match(new RegExp('(?:第\\s*|[(\\s])('+digits+')\\s*(?:卷|巻|集|冊|册)?\\s*(?:[)]?\\s*完)?[)]?\\s*$')) ||
       t.match(new RegExp('(?:第\\s*|[(\\s])('+digits+')\\s*(?:卷|巻|集|冊|册)?[)]?\\s*[:：]\\s*.+$')) ||
       t.match(new RegExp('(?:卷|巻|集|冊|册)\\s*('+digits+')[)]?\\s*$')) ||
-      t.match(new RegExp('('+digits+')\\s*(?:卷|巻|集|冊|册)[)]?\\s*$')) || t.match(/(?<=[\u3400-\u9fff])([0-9]{1,3})\s*$/);
+      t.match(new RegExp('('+digits+')\\s*(?:卷|巻|集|冊|册)[)]?\\s*$')) || t.match(/(?<=[\u3400-\u9fff)！?!~〜─。\uf6f3-])([0-9]{1,3})\s*$/) ||
+      t.match(/(?<=[A-Za-z])([0-9]{2,3})\s*$/) ||
+      t.match(/(?<=[\u3400-\u9fff)])(\d{1,3}):\s*\S/);
     const named = !boxed ? namedPart(t) : null;
     const suffix = single || position || numeric;
     if (single) { volume = '全'; sequence = 'single'; count = 1; }
@@ -787,9 +839,14 @@
     else if (named && (!numeric || named.index<=numeric.index)) { t=named.root; volume=named.number; }
     else if (suffix) t = t.slice(0, suffix.index).replace(/\(\s*$/,'').trim();
     t = t.replace(/[\s:：\-－—]+$/, '').trim();
-    if (!volume && kind !== 'main') volume = KINDS.find(([k]) => k === kind)[1].replace(' / ', '');
+    if (boxed) {
+      volume=bundled?.number || '';
+      t=(bundled?.root || title).replace(edition?.[0] || /^$/,'').replace(/\((?:首刷|限定)[^)]*\)/g,'').trim();
+      sequence='numeric'; count=null;
+    }
+    if (!boxed && !volume && kind !== 'main') volume = KINDS.find(([k]) => k === kind)[1].replace(' / ', '');
     return {work_title:t || title, volume_number:volume, volume_sequence_format:sequence,
-      published_volume_count:count, serial_status:single || completed ? 'completed' : 'unknown',
+      published_volume_count:count, serial_status:!boxed && kind==='main' && (single || completed) ? 'completed' : 'unknown',
       edition_type:editionType, edition_label:editionLabel, print_variant:print, volume_kind:kind,
       content_type:['guidebook', 'artbook'].includes(kind) ? kind : /小說|小说/.test(title) ? 'novel' : 'manga',
       sequence_role:kind === 'main' ? 'primary' : 'supplement', is_boxed:boxed, ebook};
@@ -924,13 +981,15 @@
         .filter(e=>e && !e.is_boxed && e.sequence_role==='primary' && matchesWork(e));
       const entries=[...evidence,...primary.map(r=>r.entry)], numbers=entries.map(e=>e.volume_number).filter(Boolean);
       const numeric=numbers.filter(n=>/^\d+$/.test(n)).map(Number);
-      const terminals=[...new Set(entries.filter(e=>e.serial_status==='completed' && /^\d+$/.test(e.volume_number)).map(e=>+e.volume_number))];
+      const pending = known.some(r=>setKey(r.entry)===key && (pendingDate(r.entry.pub_date) || r.warnings?.includes('预购商品，请核对出版和到货状态')));
+      const terminals=[...new Set(entries.filter(e=>!pending && e.serial_status==='completed' && /^\d+$/.test(e.volume_number)).map(e=>+e.volume_number))];
       const defaults={}, notes=[];
       const same = (field, empty) => {const values=rows.map(r=>r.entry[field]).filter(v=>v != null && v!=='' && (!Array.isArray(v) || v.length)); const unique=[...new Map(values.map(v=>[JSON.stringify(v),v])).values()]; return unique.length===1 ? unique[0] : empty;};
       Object.assign(defaults,{work_title:first.work_title,region:first.region,publisher:same('publisher',''),authors:same('authors',[]),edition_type:first.edition_type,content_type:first.content_type});
       if(new Set(rows.filter(r=>r.entry.authors?.length).map(r=>JSON.stringify(r.entry.authors))).size>1) notes.push('作者信息不一致，保留各卷作者，请核对后再统一');
-      if(primary.length && numbers.length && numbers.every(n=>n==='全')) Object.assign(defaults,{volume_sequence_format:'single',published_volume_count:1,serial_status:'completed'});
-      else if(primary.length && complete && numbers.includes('上') && numbers.includes('下') && numbers.every(n=>['上','中','下'].includes(n))) {
+      if(pending) notes.push('含预购，未按预告推算已出版总数和完结状态');
+      if(!pending && primary.length && numbers.length && numbers.every(n=>n==='全')) Object.assign(defaults,{volume_sequence_format:'single',published_volume_count:1,serial_status:'completed'});
+      else if(!pending && primary.length && complete && numbers.includes('上') && numbers.includes('下') && numbers.every(n=>['上','中','下'].includes(n))) {
         const middle=numbers.includes('中'); Object.assign(defaults,{volume_sequence_format:middle?'upper_middle_lower':'upper_lower',published_volume_count:middle?3:2,serial_status:'completed'});
       } else if(terminals.length===1 && numeric.length===numbers.length && Math.max(...numeric)<=terminals[0]) Object.assign(defaults,{volume_sequence_format:'numeric',published_volume_count:terminals[0],serial_status:'completed'});
       else {
@@ -1062,7 +1121,8 @@
     if (!cover) warnings.push('封面暂缺');
     if (ebook) warnings.unshift('博客来当前仅提供电子书资料；缺失项目请人工补录');
     const supportedId=/^001\d+$/.test(id) || ebook && /^E\d+$/i.test(id);
-    return {id, title, entry, cover, warnings, ebook, metadataRevision:1, blocked:!supportedId ? '仅支持中文博客来商品' : parts.is_boxed ? '盒装 / 多册合售请在书库按套装核对，不能当作一卷导出' : '', fetchedAt:Date.now()};
+    markPending(entry,warnings,false);
+    return {id, title, entry, cover, warnings, ebook, metadataRevision:2, blocked:!supportedId ? '仅支持中文博客来商品' : parts.is_boxed ? '盒装 / 多册合售请在书库按套装核对，不能当作一卷导出' : '', fetchedAt:Date.now()};
   }
   function regionFromIsbn(code) {
     return /^(978626|978957|978986)/.test(code) ? 'TW' : /^(978962|978988)/.test(code) ? 'HK' : /^9787/.test(code) ? 'CN' : /^9784/.test(code) ? 'JP' : 'UNKNOWN';
@@ -1145,7 +1205,8 @@
     if(!cover) warnings.push('封面暂缺');
     if(!entry.description) warnings.push('简介暂缺');
     if(!entry.format) warnings.push('开本暂缺，请核对原站规格');
-    return {id,title,entry,cover,coverAlternative:raw.cover_alternative || '',warnings,metadataRevision:1,ebook,blocked:raw.blocked || (ebook?'电子书不能作为实体卷册导出':parts.is_boxed?'盒装 / 多册合售不能当作一卷导出，请核对套装':''),fetchedAt:Date.now()};
+    markPending(entry,warnings,raw.preorder);
+    return {id,title,entry,cover,coverAlternative:raw.cover_alternative || '',warnings,metadataRevision:2,ebook,blocked:raw.blocked || (ebook?'电子书不能作为实体卷册导出':parts.is_boxed?'盒装 / 多册合售不能当作一卷导出，请核对套装':''),fetchedAt:Date.now()};
   }
   function doubanIntro(doc) {
     let reading=false; const texts=[];
@@ -1457,6 +1518,16 @@
       rec.blocked=!supportedId ? '仅支持中文博客来商品' : parts.is_boxed ? '盒装 / 多册合售请在书库按套装核对，不能当作一卷导出' : '';
       rec.warnings=[...(rec.warnings || []).filter(w=>!w.includes('电子书')),'博客来当前仅提供电子书资料；缺失项目请人工补录'];
     }
+    if (rec.metadataRevision!==2 && id.startsWith('pub-kingstone:')) {
+      const {ebook,...updated}=parts;
+      Object.assign(rec.entry,updated);
+    }
+    if(parts.is_boxed) {
+      rec.entry.is_boxed=true;
+      rec.entry.volume_number=parts.volume_number;
+      rec.blocked=rec.blocked || '多册合售，请按套装核对，不能作为单卷导出';
+    }
+    markPending(rec.entry,rec.warnings ||= [],false);
     rec.entry.publisher=canonicalPublisher(rec.entry.publisher) || null;
     // Reparse cached titles with the new rules without downloading again.
     // Explicit per-volume draft edits are applied by the caller afterward.

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         书库采集 · 金石堂 / 三民 / 豆瓣 / 出版社资料与封面
 // @namespace    local.books.cover
-// @version      2.8.9
+// @version      2.8.10
 // @description  勾选或粘贴本站链接，核对作品与卷号，导出作品／单卷原图 ZIP 或 Excel；新版 ZIP 需 PC 1.0.12。支持读册生活、金石堂、三民、豆瓣、出版社及博客来。
 // @author       you
 // @homepageURL  https://github.com/ddsb78/manga-library/tree/main/userscript
@@ -785,8 +785,38 @@
     if (!warnings.includes('预购商品，请核对出版和到货状态')) warnings.push('预购商品，请核对出版和到货状态');
   }
 
+  // Verified printed editions. A game issue covering two updates is one guide.
+  function printedGuideIssue(t) {
+    const pair=t.match(/^偶像[學学][園园]\s*Friends!\s*公式\s*FANBOOK\s*Ver\.?\s*\(?\s*0?([13])\s*\+\s*0?([24])\s*集?\s*\)?$/i);
+    if (!pair || +pair[2]!==+pair[1]+1) return '';
+    return '偶像學園Friends!公式FANBOOK Ver.'+pair[1]+'+'+pair[2];
+  }
+  function numberedRetailTitle(t) {
+    // Match the full subtitle, never an unnumbered title just because it shares a prefix.
+    if (/^艾[蘿萝]娜/.test(t)) {
+      const compact=t.replace(/\s+/g,'');
+      if (['艾蘿娜被半獸人淫紋侵蝕的女騎士之末路','艾萝娜被半兽人淫纹侵蚀的女骑士之末路'].includes(compact)) return t.slice(0,3)+' 1';
+      if (['艾蘿娜2為半獸人淫紋所苦的巫女墜入深淵','艾萝娜2为半兽人淫纹所苦的巫女坠入深渊'].includes(compact)) return t.slice(0,3)+' 2';
+    }
+    const comic=t.match(/^([鳳凤]于九天)\s*(?:\(\s*(\d{1,2})\s*\)\s*漫[畫画]版|\(?漫[畫画]版\)?\s*(\d{1,2}))$/);
+    if (comic) return comic[1]+'(漫畫版) '+(comic[2]||comic[3]);
+    const ord=t.match(/^(.+?)\s*第\s*([零〇一二三四五六七八九十百壹貳贰參叁肆伍陸陆柒捌玖拾佰]+)\s*[卷巻](?:[:\s]+[^\d+~－-].*|完|特[裝装]版)?$/);
+    if (ord && !/[+~]/.test(t) && !bundleInfo(t) && +numberText(ord[2])>0 && +numberText(ord[2])<=300)
+      return ord[1].trim().replace(/\s+漫[畫画]版$/,'(漫畫版)')+' '+numberText(ord[2])+(t.endsWith('完')?' 完':'');
+    return t.replace(/^限>\s*/,'')
+      .replace(/^(代官山[詛诅]咒屋)\s*st\.\s*(?=\d{1,3}(?:\s*\(?完\)?)?$)/i,'$1 ')
+      .replace(/(\s\d{1,3})\.(?=\s*(?:\(完\))?$)/,'$1')
+      .replace(/(\d\))\s*(?:\d{1,3}元|\+附[錄录])$/,'$1')
+      .replace(/(\d\)?|END)\s*[(【[]\s*(?:買斷不(?:可)?退|买断不(?:可)?退|普通版|實體通路版|实体通路版|韓漫|韩漫)\s*[)】\]](?:\[限\])?$/,'$1');
+  }
   function identity(title) {
     let t = clean(title).normalize('NFKC').replace(/^博客來[-－—:：]\s*/, '');
+    const guide=printedGuideIssue(t);
+    if (guide) return {work_title:guide, volume_number:'全', volume_sequence_format:'single',
+      published_volume_count:1,serial_status:'unknown',edition_type:'tankobon',edition_label:'单行本',
+      print_variant:'standard',volume_kind:'guidebook',content_type:'guidebook',
+      sequence_role:'supplement',is_boxed:false,ebook:false};
+    t=numberedRetailTitle(t);
     const bundled = bundleInfo(t);
     const boxed = Boolean(bundled) || /\d+\s*[-~～]\s*\d+\s*[集卷冊册]/.test(t);
     const ebook = /電子書|电子书|e-?book/i.test(t);
@@ -1122,7 +1152,7 @@
     if (ebook) warnings.unshift('博客来当前仅提供电子书资料；缺失项目请人工补录');
     const supportedId=/^001\d+$/.test(id) || ebook && /^E\d+$/i.test(id);
     markPending(entry,warnings,false);
-    return {id, title, entry, cover, warnings, ebook, metadataRevision:2, blocked:!supportedId ? '仅支持中文博客来商品' : parts.is_boxed ? '盒装 / 多册合售请在书库按套装核对，不能当作一卷导出' : '', fetchedAt:Date.now()};
+    return {id, title, entry, cover, warnings, ebook, metadataRevision:3, blocked:!supportedId ? '仅支持中文博客来商品' : parts.is_boxed ? '盒装 / 多册合售请在书库按套装核对，不能当作一卷导出' : '', fetchedAt:Date.now()};
   }
   function regionFromIsbn(code) {
     return /^(978626|978957|978986)/.test(code) ? 'TW' : /^(978962|978988)/.test(code) ? 'HK' : /^9787/.test(code) ? 'CN' : /^9784/.test(code) ? 'JP' : 'UNKNOWN';
@@ -1206,7 +1236,7 @@
     if(!entry.description) warnings.push('简介暂缺');
     if(!entry.format) warnings.push('开本暂缺，请核对原站规格');
     markPending(entry,warnings,raw.preorder);
-    return {id,title,entry,cover,coverAlternative:raw.cover_alternative || '',warnings,metadataRevision:2,ebook,blocked:raw.blocked || (ebook?'电子书不能作为实体卷册导出':parts.is_boxed?'盒装 / 多册合售不能当作一卷导出，请核对套装':''),fetchedAt:Date.now()};
+    return {id,title,entry,cover,coverAlternative:raw.cover_alternative || '',warnings,metadataRevision:3,ebook,blocked:raw.blocked || (ebook?'电子书不能作为实体卷册导出':parts.is_boxed?'盒装 / 多册合售不能当作一卷导出，请核对套装':''),fetchedAt:Date.now()};
   }
   function doubanIntro(doc) {
     let reading=false; const texts=[];
@@ -1518,7 +1548,8 @@
       rec.blocked=!supportedId ? '仅支持中文博客来商品' : parts.is_boxed ? '盒装 / 多册合售请在书库按套装核对，不能当作一卷导出' : '';
       rec.warnings=[...(rec.warnings || []).filter(w=>!w.includes('电子书')),'博客来当前仅提供电子书资料；缺失项目请人工补录'];
     }
-    if (rec.metadataRevision!==2 && id.startsWith('pub-kingstone:')) {
+    if (rec.metadataRevision!==3 && id.startsWith('pub-kingstone:')) {
+      if (!parts.is_boxed && !parts.ebook && parts.volume_kind==='guidebook' && /^盒装 \/ 多册合售|^多册合售/.test(rec.blocked || '')) rec.blocked='';
       const {ebook,...updated}=parts;
       Object.assign(rec.entry,updated);
     }
